@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db/prisma'
 import type { SessionUser } from '@/lib/auth/session'
 import { appendAudit } from './audit'
 import { BookkeepingError, LockedRecordError, NotFoundError } from './errors'
-import { assertNotInClosedYear } from './guards'
+import { assertNotInClosedYear, loadClosedRanges } from './guards'
 import {
   checkAccountsExist,
   checkLines,
@@ -14,6 +14,8 @@ import {
 } from './journals'
 import { formatMoney, formatPounds, toMoney } from './money'
 import { refreshBankTransactionStatuses } from './reconciliation'
+import { MAX_BULK_LINES } from './reconcile-actions'
+import type { BulkOutcome } from './transactions'
 import type { JournalStatus, Money } from './types'
 
 // Transfers: money moved between two accounts the business already owns.
@@ -340,6 +342,8 @@ export type TransferCandidate = {
   amount: string
   fromBankName: string
   toBankName: string
+  /** The account at the far end from this statement line's own. */
+  otherBankAccountId: string
   /** Which end of the transfer this statement line is: the money out, or the money in. */
   side: 'out' | 'in'
   /** How far the transfer's date is from the statement line's, for ordering. */
@@ -458,6 +462,7 @@ export async function findTransferCandidatesForLines(
         amount: formatMoney(row.amount),
         fromBankName: row.from_bank_name,
         toBankName: row.to_bank_name,
+        otherBankAccountId: side === 'out' ? row.to_bank_account_id : row.from_bank_account_id,
         side,
         daysApart: Math.round(days),
       })
@@ -475,4 +480,256 @@ export async function findTransferCandidates(
   line: MatchableTransferLine,
 ): Promise<TransferCandidate[]> {
   return (await findTransferCandidatesForLines([line])).get(line.id) ?? []
+}
+
+// ---------------------------------------------------------------------------
+// Recording statement lines as transfers, a batch at a time
+// ---------------------------------------------------------------------------
+
+export type RecordTransfersOutcome = BulkOutcome & {
+  /** Transfers written new by this batch. */
+  created: number
+  /** Lines tied to a transfer that was already in the books. */
+  matchedExisting: number
+}
+
+type TransferBankLine = {
+  id: string
+  bank_account_id: string
+  date: Date
+  reference: string | null
+  amount: Prisma.Decimal
+  status: 'unreconciled' | 'reconciled' | 'ignored'
+  matched: Prisma.Decimal
+}
+
+/**
+ * Say that each of these statement lines was money moved to or from one other
+ * account the business owns - the director's savings pot, the card, the cash tin.
+ *
+ * Which way each one went comes from the bank's own sign, never from the browser:
+ * money out of this account went INTO the other one, money in came OUT of it. So
+ * a selection with both in it is fine, and each line gets the transfer it is.
+ *
+ * Where the other half has already been recorded (the savings statement was
+ * done first, say), a second transfer would move the money twice and leave both
+ * balances wrong by the amount. So a line with exactly one transfer already in
+ * the books that fits it - same accounts, same amount, close in date, that end
+ * not yet ticked off - is tied to that instead. Two or more that fit is a choice
+ * only a person can make, and the line says so rather than guessing.
+ *
+ * Same three rules as the rest of the bulk actions: a line is checked before
+ * anything is written, one bad line never strands the rest, and everything that
+ * survives is written in one database transaction.
+ */
+export async function recordTransfersFromBankLines(
+  ids: string[],
+  otherBankAccountId: string,
+  user: SessionUser | null,
+): Promise<RecordTransfersOutcome> {
+  if (ids.length === 0) throw new BookkeepingError('invalid', 'No statement lines were chosen.')
+  if (ids.length > MAX_BULK_LINES) {
+    throw new BookkeepingError('too_large', `That is ${ids.length} lines at once. Do up to ${MAX_BULK_LINES} at a time.`)
+  }
+  if (!otherBankAccountId) {
+    throw new BookkeepingError('invalid', 'Choose the account the money went to or came from.')
+  }
+
+  const rows = await prisma.$queryRaw<TransferBankLine[]>`
+    SELECT b."id", b."bank_account_id", b."date", b."reference", b."amount", b."status",
+           COALESCE((SELECT SUM(r."amount") FROM "bk_reconciliations" r
+                     WHERE r."bank_transaction_id" = b."id"), 0)::numeric AS matched
+    FROM "bk_bank_transactions" b
+    WHERE b."id" = ANY(${ids}::text[])
+  `
+  const lines = new Map(rows.map((row) => [row.id, row]))
+
+  // Every account in play, looked up once. An archived or unwired account
+  // throws here, for the whole batch, because it is wrong for every line alike.
+  const accountIds = [...new Set([otherBankAccountId, ...rows.map((row) => row.bank_account_id)])]
+  const nominals = await nominalsFor(accountIds)
+  const other = nominals.get(otherBankAccountId)!
+  const { years } = await loadClosedRanges()
+
+  const failed: BulkOutcome['failed'] = []
+  const open: TransferBankLine[] = []
+
+  for (const id of ids) {
+    const line = lines.get(id)
+    if (!line) {
+      failed.push({ id, error: 'That statement line could not be found.' })
+      continue
+    }
+    if (line.status === 'ignored') {
+      failed.push({ id, error: 'That line has been set aside. Put it back first if it was a transfer.' })
+      continue
+    }
+    if (!line.matched.isZero()) {
+      failed.push({
+        id,
+        error: 'Something is already matched to that line. Take that off first - a transfer accounts for the whole line or none of it.',
+      })
+      continue
+    }
+    if (line.amount.isZero()) {
+      failed.push({ id, error: 'That line is for nothing, so nothing moved.' })
+      continue
+    }
+    if (line.bank_account_id === otherBankAccountId) {
+      failed.push({ id, error: `That line is on ${other.name} itself, and money cannot be moved to the account it is already in.` })
+      continue
+    }
+    const year = years.find(
+      (row) => line.date.getTime() >= row.start_date.getTime() && line.date.getTime() <= row.end_date.getTime(),
+    )
+    if (year) {
+      failed.push({ id, error: `That date falls in ${year.name}, which has been closed off.` })
+      continue
+    }
+    open.push(line)
+  }
+
+  if (open.length === 0) return { done: 0, failed, created: 0, matchedExisting: 0 }
+
+  // The other half, where it is already in the books.
+  const candidates = await findTransferCandidatesForLines(
+    open.map((line) => ({
+      id: line.id,
+      bankAccountId: line.bank_account_id,
+      date: line.date.toISOString().slice(0, 10),
+      amount: formatMoney(line.amount),
+    })),
+  )
+  const fitting = new Map<string, TransferCandidate[]>()
+  for (const line of open) {
+    fitting.set(
+      line.id,
+      (candidates.get(line.id) ?? []).filter((candidate) => candidate.otherBankAccountId === otherBankAccountId),
+    )
+  }
+
+  // The candidate query does not look at locks, so the ones about to be used are
+  // checked properly before anything is written.
+  const candidateIds = [...new Set([...fitting.values()].flat().map((candidate) => candidate.journalId))]
+  const locked = new Set(
+    candidateIds.length === 0
+      ? []
+      : (
+          await prisma.$queryRaw<{ id: string }[]>`
+            SELECT "id" FROM "bk_journals"
+            WHERE "id" = ANY(${candidateIds}::text[]) AND "locked_period_id" IS NOT NULL
+          `
+        ).map((row) => row.id),
+  )
+
+  type Planned = { line: TransferBankLine; journalId: string | null }
+  const planned: Planned[] = []
+  // One transfer end takes one statement line. Two identical movements a week
+  // apart and one transfer in the books is where the machine stands back.
+  const claimed = new Set<string>()
+
+  for (const line of open) {
+    const fits = fitting.get(line.id) ?? []
+    if (fits.length > 1) {
+      failed.push({
+        id: line.id,
+        error: `There are ${fits.length} transfers to or from ${other.name} already in the books that fit this line. Open the line and pick the right one.`,
+      })
+      continue
+    }
+    const fit = fits[0]
+    if (!fit) {
+      planned.push({ line, journalId: null })
+      continue
+    }
+    if (locked.has(fit.journalId)) {
+      failed.push({ id: line.id, error: 'The transfer that fits this line is in a closed period, so it cannot be matched now.' })
+      continue
+    }
+    if (claimed.has(fit.journalId)) {
+      failed.push({ id: line.id, error: 'The transfer that fits this line is already being used by another line in this batch.' })
+      continue
+    }
+    claimed.add(fit.journalId)
+    planned.push({ line, journalId: fit.journalId })
+  }
+
+  if (planned.length === 0) return { done: 0, failed, created: 0, matchedExisting: 0 }
+
+  const createdIds = await prisma.$transaction(async (tx) => {
+    const made: string[] = []
+    for (const item of planned) {
+      if (item.journalId) continue
+      const own = nominals.get(item.line.bank_account_id)!
+      const out = item.line.amount.isNegative()
+      const ownSide = { bankAccountId: item.line.bank_account_id, ...own }
+      const otherSide = { bankAccountId: otherBankAccountId, ...other }
+      const checked: CheckedTransfer = {
+        date: item.line.date,
+        amount: item.line.amount.abs(),
+        from: out ? ownSide : otherSide,
+        to: out ? otherSide : ownSide,
+        narrative: out ? `Transfer from ${own.name} to ${other.name}` : `Transfer from ${other.name} to ${own.name}`,
+        reference: item.line.reference?.trim() || null,
+        status: 'posted',
+      }
+      const [created] = await tx.$queryRaw<{ id: string }[]>`
+        INSERT INTO "bk_journals"
+          ("date", "reference", "narrative", "status", "source", "kind",
+           "from_bank_account_id", "to_bank_account_id",
+           "created_by_user_id", "updated_by_user_id")
+        VALUES (
+          ${checked.date}::date, ${checked.reference}, ${checked.narrative},
+          'posted', 'transfer', 'transfer',
+          ${checked.from.bankAccountId}, ${checked.to.bankAccountId},
+          ${user?.id ?? null}, ${user?.id ?? null}
+        )
+        RETURNING "id"
+      `
+      await insertLines(tx, created!.id, sidesOf(checked))
+      item.journalId = created!.id
+      made.push(created!.id)
+    }
+
+    // Signed from the statement line: the end the money left is negative, the
+    // end it arrived in positive, exactly as matchTransfer records it.
+    await tx.$executeRaw`
+      INSERT INTO "bk_reconciliations"
+        ("bank_transaction_id", "journal_id", "amount", "match_method", "created_by_user_id")
+      SELECT d."bank_id", d."journal_id", d."amount"::numeric, 'manual', ${user?.id ?? null}
+      FROM UNNEST(
+        ${planned.map((item) => item.line.id)}::text[],
+        ${planned.map((item) => item.journalId!)}::text[],
+        ${planned.map((item) => formatMoney(item.line.amount))}::text[]
+      ) AS d("bank_id", "journal_id", "amount")
+      ON CONFLICT ("bank_transaction_id", "journal_id") WHERE "journal_id" IS NOT NULL
+        DO UPDATE SET "amount" = EXCLUDED."amount", "match_method" = EXCLUDED."match_method"
+    `
+    await refreshBankTransactionStatuses(tx, planned.map((item) => item.line.id))
+    return made
+  })
+
+  const total = planned.reduce((sum, item) => sum.plus(item.line.amount.abs()), new Prisma.Decimal(0))
+  await appendAudit({
+    action: 'reconciliation.transfers-recorded',
+    entityType: 'bank_transaction',
+    entityId: planned[0]!.line.id,
+    summary: `${planned.length} statement line${planned.length === 1 ? '' : 's'} recorded as transfers to or from ${other.name}, ${formatPounds(total)} in all`,
+    detail: {
+      otherBankAccountId,
+      bankTransactionIds: planned.map((item) => item.line.id),
+      createdJournalIds: createdIds,
+      matchedExistingJournalIds: planned
+        .filter((item) => item.journalId && !createdIds.includes(item.journalId))
+        .map((item) => item.journalId),
+    },
+    user,
+  })
+
+  return {
+    done: planned.length,
+    failed,
+    created: createdIds.length,
+    matchedExisting: planned.length - createdIds.length,
+  }
 }

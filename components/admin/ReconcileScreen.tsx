@@ -121,6 +121,7 @@ type TransferCandidate = {
   amount: string
   fromBankName: string
   toBankName: string
+  otherBankAccountId: string
   side: 'out' | 'in'
   daysApart: number
 }
@@ -217,6 +218,7 @@ export default function ReconcileScreen({
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [rowCategory, setRowCategory] = useState<Record<string, string>>({})
   const [bulkCategory, setBulkCategory] = useState('')
+  const [transferAccount, setTransferAccount] = useState('')
   const [vatRateCode, setVatRateCode] = useState('zero')
   const [leaveForReview, setLeaveForReview] = useState(false)
   const [reason, setReason] = useState('')
@@ -481,6 +483,8 @@ export default function ReconcileScreen({
   }
 
   const account = accounts.find((item) => item.id === accountId)
+  // Where a transfer out of this account could have gone, or one in come from.
+  const otherAccounts = accounts.filter((item) => item.id !== accountId)
   const summary = feed?.summary ?? null
   const allTicked = rows.length > 0 && selected.size === rows.length
 
@@ -818,6 +822,46 @@ export default function ReconcileScreen({
             </button>
           </div>
 
+          {/* Money moved between two of the business's own accounts. Which way
+              each line went comes from its own sign, so a mix of in and out
+              is fine: out of here went to the chosen account, in came from it. */}
+          {otherAccounts.length > 0 && (
+            <div className="bkr-bulk-row">
+              <label className="bkr-tiny" htmlFor="bkr-transfer-account" style={{ margin: 0 }}>
+                Moved to or from
+              </label>
+              <select
+                id="bkr-transfer-account"
+                value={otherAccounts.some((item) => item.id === transferAccount) ? transferAccount : ''}
+                onChange={(event) => setTransferAccount(event.target.value)}
+                style={{ ...controlStyle, minWidth: '14rem', minHeight: '2.25rem' }}
+              >
+                <option value="">Another of your accounts</option>
+                {otherAccounts.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                    {item.account_last4 ? ` (ending ${item.account_last4})` : ''}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy || !otherAccounts.some((item) => item.id === transferAccount)}
+                onClick={() =>
+                  bulk(
+                    [...selected],
+                    { action: 'transfer', otherBankAccountId: transferAccount },
+                    'recorded as transfers',
+                    'were left as they were',
+                  )
+                }
+              >
+                {busy ? 'Working…' : `Record ${selected.size} as transfer${selected.size === 1 ? '' : 's'}`}
+              </button>
+            </div>
+          )}
+
           <div className="bkr-bulk-row">
             <input
               className="bkr-input"
@@ -851,7 +895,9 @@ export default function ReconcileScreen({
             )}
           </div>
           <p className="bkr-tiny" style={{ margin: 0 }}>
-            Recording takes the date, the name and the amount straight off the bank&rsquo;s own line.
+            Recording takes the date, the name and the amount straight off the bank&rsquo;s own line. A
+            transfer goes the way the line does: money out went to the account you choose, money in came
+            from it, and where the other half is already in the books the line is ticked off against that.
           </p>
         </div>
       )}

@@ -167,7 +167,10 @@ computation follows the same rule.
   crediting the one it came from. Both statement lines can be ticked off against
   it on Reconcile, one at each end, which is the difference between the balances
   being right and both of them being wrong by the same amount in opposite
-  directions.
+  directions. A batch of statement lines can also be ticked on Reconcile and
+  recorded as transfers to or from another account in one go; each goes the
+  way its own line went, and a line whose other half is already recorded is
+  ticked off against that rather than written twice.
 - **Director's loan account.** What the company owes you, or you owe the company,
   stated in those words rather than as a sign. Fed by both bank transfers and
   journals, with the year-end position, the section 455 date and the benefit-in-

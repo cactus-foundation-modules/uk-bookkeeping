@@ -58,6 +58,7 @@ export type AuditAction =
   | 'reconciliation.settled'
   | 'reconciliation.set-aside'
   | 'reconciliation.put-back'
+  | 'reconciliation.transfers-recorded'
   | 'journal.created'
   | 'journal.updated'
   | 'journal.deleted'

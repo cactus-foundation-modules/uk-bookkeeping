@@ -505,6 +505,11 @@ function attachWrappedLines(lines: WorkingLine[], orphans: Orphan[]): void {
     return null
   }
 
+  // The dated row a page opens with, provided nothing loose sits above it - a
+  // wrapped line above it is that row's own start, and the page before has no
+  // claim on it.
+  const firstLineOn = (page: number): WorkingLine | null => pages.get(page)?.[0]?.line ?? null
+
   for (const [page, list] of pages) {
     // Split the page into runs of rows set close together.
     const blocks: Placed[][] = []
@@ -537,6 +542,26 @@ function attachWrappedLines(lines: WorkingLine[], orphans: Orphan[]): void {
           : null
       if (carriedOver) {
         for (const placed of loose) give(carriedOver, placed.orphan)
+        continue
+      }
+
+      // The mirror of that: rows at the very bottom of a page, in step with the
+      // transactions above them but with no dated row of their own, and a next
+      // page that opens straight onto a dated row. That is the start of the
+      // transaction the next page begins with - its first line printed before the
+      // break, the rest (date, amount and all) after it. Left to nearest, it sits
+      // a whole transaction's gap from anything on its own page and is dropped,
+      // and the next page's line keeps only the back half of its payee's name.
+      const above = blocks[index - 1]
+      const carriedForward =
+        dated.length === 0 &&
+        index === blocks.length - 1 &&
+        above?.some((placed) => placed.line) &&
+        above[above.length - 1]!.y - block[0]!.y <= entryGap * 1.5
+          ? firstLineOn(page + 1)
+          : null
+      if (carriedForward) {
+        for (const placed of loose) give(carriedForward, placed.orphan)
         continue
       }
 

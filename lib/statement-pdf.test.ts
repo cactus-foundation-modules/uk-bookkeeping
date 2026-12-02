@@ -535,6 +535,75 @@ describe('a PDF carrying a pot statement after the account one', () => {
   })
 })
 
+describe('a description whose first line is the last thing on the page', () => {
+  // Monzo again, but this time the break falls inside a transaction the other
+  // way round: its first line is printed at the foot of one page, and the date,
+  // amount and the rest of the description open the next one. Printed newest
+  // first. Running balance from 50.00.
+  const money = (y: number, amount: string, balance: string): Cell[] => [
+    { x: alignRight(440, amount), y, text: amount },
+    { x: alignRight(525, balance), y, text: balance },
+  ]
+  const parsed = parseStatementPdf(
+    buildPdf(
+      [
+        { x: 280, y: 800, text: 'Business Account statement', size: 14 },
+        { x: 359, y: 780, text: '01/11/2026 - 30/11/2026' },
+        { x: 70, y: 600, text: 'Date', size: 10 },
+        { x: 153, y: 600, text: 'Description', size: 10 },
+        { x: 380, y: 600, text: '(GBP) Amount', size: 10 },
+        { x: 460, y: 600, text: '(GBP) Balance', size: 10 },
+
+        { x: 70, y: 570, text: '30/11/2026' },
+        { x: 153, y: 570, text: 'A Customer (P2P Payment)' },
+        ...money(570, '-23.00', '87.00'),
+
+        { x: 70, y: 534, text: '29/11/2026' },
+        { x: 153, y: 534, text: 'A Customer (P2P Payment)' },
+        ...money(534, '-50.00', '110.00'),
+
+        { x: 153, y: 504, text: 'SQUARE (Faster Payments) Reference:' },
+        { x: 70, y: 497, text: '28/11/2026' },
+        ...money(497, '297.92', '160.00'),
+        { x: 153, y: 490, text: 'T3AHDMN2JYR1XR1' },
+
+        // The start of the next page's first transaction.
+        { x: 153, y: 461, text: 'Dynamic Office Seating Ltd (Faster', pieces: ['Dynamic O', 'ﬃ', 'ce Seating Ltd (Faster'] },
+      ],
+      [
+        [
+          { x: 70, y: 791, text: '25/11/2026' },
+          { x: 153, y: 791, text: 'Payments) Reference: DESKWELL 8861' },
+          ...money(791, '-1,049.98', '-137.92'),
+
+          { x: 153, y: 758, text: 'Dynamic Office Seating Ltd (Faster', pieces: ['Dynamic O', 'ﬃ', 'ce Seating Ltd (Faster'] },
+          { x: 70, y: 751, text: '25/11/2026' },
+          ...money(751, '-147.85', '912.06'),
+          { x: 153, y: 744, text: 'Payments) Reference: DESKWELL 8860' },
+
+          { x: 70, y: 714, text: '24/11/2026' },
+          { x: 153, y: 714, text: 'A Customer (P2P Payment)' },
+          ...money(714, '1,009.91', '1,059.91'),
+        ],
+      ],
+      { widths: true },
+    ),
+  )
+  const supplier = parsed.lines.find((line) => line.amount === '-1049.98')!
+
+  it('joins the line from the foot of the page onto the transaction it starts', () => {
+    expect(supplier.details).toBe('Dynamic Office Seating Ltd (Faster Payments) Reference: DESKWELL 8861')
+    expect(supplier.counterparty).toBe('Dynamic Office Seating Ltd')
+    expect(supplier.reference).toBe('DESKWELL 8861')
+  })
+
+  it('leaves the transaction above the break as it was', () => {
+    expect(parsed.lines.find((line) => line.amount === '297.92')!.details).toBe('SQUARE (Faster Payments) Reference: T3AHDMN2JYR1XR1')
+    expect(parsed.lines).toHaveLength(6)
+    expect(parsed.warnings).toEqual([])
+  })
+})
+
 describe('a statement that reprints its title and header on every page', () => {
   const page = (title: boolean, rows: Cell[]): Cell[] => [
     ...(title ? [{ x: 36, y: 800, text: 'Business account statement', size: 14 }] : []),

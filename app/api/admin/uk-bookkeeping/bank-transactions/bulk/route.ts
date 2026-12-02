@@ -7,11 +7,13 @@ import {
   setBankLinesIgnored,
 } from '@/modules/uk-bookkeeping/lib/reconcile-actions'
 import { requireBookkeepingUser } from '@/modules/uk-bookkeeping/lib/permissions'
+import { recordTransfersFromBankLines } from '@/modules/uk-bookkeeping/lib/transfers'
 import { VAT_RATE_CODES, type VatRateCode } from '@/modules/uk-bookkeeping/lib/types'
 
 // Doing the same thing to a handful of statement lines at once: code them all to
-// one category, tick off the ones the matcher is sure about, set a run of
-// internal transfers aside. The single-line buttons come through here too, with
+// one category, record a run of them as transfers to or from another of the
+// business's own accounts, tick off the ones the matcher is sure about, set a
+// run aside. The single-line buttons come through here too, with
 // one id, so there is one code path and one set of refusals rather than two.
 
 export async function POST(request: NextRequest) {
@@ -55,6 +57,15 @@ export async function POST(request: NextRequest) {
             gate.user,
           ),
         )
+      }
+      case 'transfer': {
+        if (typeof body.otherBankAccountId !== 'string' || !body.otherBankAccountId) {
+          return NextResponse.json(
+            { error: 'Choose the account the money went to or came from.' },
+            { status: 400 },
+          )
+        }
+        return NextResponse.json(await recordTransfersFromBankLines(chosen, body.otherBankAccountId, gate.user))
       }
       case 'accept-suggested':
         return NextResponse.json(await acceptSuggestedMatches(chosen, gate.user))
