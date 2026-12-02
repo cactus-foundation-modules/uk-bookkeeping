@@ -103,8 +103,10 @@ computation follows the same rule.
   columns sit - so a bank the module has never seen still works, and no PDF
   library is needed to do it. What the statement says about its own totals and
   running balance is checked against what was read, and shown to you, before
-  anything is written. A scan or a photograph of a paper statement is refused in
-  plain words rather than guessed at.
+  anything is written. A PDF that carries a second statement after the first -
+  a pot or a linked savings account - has that one left out, and says so, so
+  money moved into it is not booked twice. A scan or a photograph of a paper
+  statement is refused in plain words rather than guessed at.
   Importing keeps the bank's lines and stops there: you are never asked what two
   hundred of them were for before a single one is saved, because that is the job
   nobody finishes, and an import abandoned halfway has kept nothing at all.

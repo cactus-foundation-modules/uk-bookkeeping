@@ -385,7 +385,7 @@ const alignRight = (edge: number, text: string, size = 8): number => edge - (tex
  *
  * Printed newest first. Running balance from 100.00.
  */
-function monzoStyleStatement(): Buffer {
+function monzoStyleStatement(extraPages: Cell[][] = []): Buffer {
   const money = (y: number, amount: string, balance: string): Cell[] => [
     { x: alignRight(440, amount), y, text: amount },
     { x: alignRight(525, balance), y, text: balance },
@@ -449,10 +449,26 @@ function monzoStyleStatement(): Buffer {
         { x: 118, y: 620, text: "We're covered by the FSCS. " },
         { x: 246, y: 620, text: 'The FSCS compensate depositors if a bank fails.' },
       ],
+      ...extraPages,
     ],
     { widths: true },
   )
 }
+
+/** Monzo's pot statement, which follows the account's in the same PDF with a title and header of its own. */
+const potStatementPage: Cell[] = [
+  { x: 380, y: 800, text: 'Pot statement', size: 14 },
+  { x: 359, y: 780, text: '01/09/2026 - 30/09/2026' },
+  { x: 440, y: 740, text: 'Pot balance' },
+  { x: 70, y: 600, text: 'Date', size: 10 },
+  { x: 153, y: 600, text: 'Description', size: 10 },
+  { x: 380, y: 600, text: '(GBP) Amount', size: 10 },
+  { x: 460, y: 600, text: '(GBP) Balance', size: 10 },
+  { x: 70, y: 570, text: '25/09/2026' },
+  { x: 153, y: 570, text: 'Deposit' },
+  { x: alignRight(440, '20.00'), y: 570, text: '20.00' },
+  { x: alignRight(525, '20.00'), y: 570, text: '20.00' },
+]
 
 describe('a statement laid out like Monzo', () => {
   const parsed = parseStatementPdf(monzoStyleStatement())
@@ -501,6 +517,49 @@ describe('a statement laid out like Monzo', () => {
   it('reads the statement period printed under the title', () => {
     expect(parsed.meta.periodStart).toBe('2026-09-01')
     expect(parsed.meta.periodEnd).toBe('2026-09-30')
+  })
+})
+
+describe('a PDF carrying a pot statement after the account one', () => {
+  const parsed = parseStatementPdf(monzoStyleStatement([potStatementPage]))
+
+  it('leaves the pot statement out, so its deposit is not booked twice', () => {
+    expect(parsed.lines).toHaveLength(7)
+    expect(parsed.lines.some((line) => line.details === 'Deposit')).toBe(false)
+  })
+
+  it('still ties back to the running balance, and says what it left out', () => {
+    expect(parsed.warnings).toHaveLength(1)
+    expect(parsed.warnings[0]).toMatch(/second statement/)
+    expect(parsed.warnings[0]).not.toMatch(/running balance/)
+  })
+})
+
+describe('a statement that reprints its title and header on every page', () => {
+  const page = (title: boolean, rows: Cell[]): Cell[] => [
+    ...(title ? [{ x: 36, y: 800, text: 'Business account statement', size: 14 }] : []),
+    { x: 41, y: 660, text: 'Date' },
+    { x: 188, y: 660, text: 'Details' },
+    { x: 420, y: 660, text: 'Amount' },
+    { x: 500, y: 660, text: 'Balance' },
+    ...rows,
+  ]
+  const row = (y: number, date: string, details: string, amount: string, balance: string): Cell[] => [
+    { x: 41, y, text: date },
+    { x: 188, y, text: details },
+    { x: 420, y, text: amount },
+    { x: 500, y, text: balance },
+  ]
+  const parsed = parseStatementPdf(
+    buildPdf(
+      page(true, [...row(630, '01 Jul 2026', 'First', '10.00', '110.00'), ...row(600, '02 Jul 2026', 'Second', '-5.00', '105.00')]),
+      [page(true, [...row(630, '03 Jul 2026', 'Third', '20.00', '125.00'), ...row(600, '04 Jul 2026', 'Fourth', '-1.00', '124.00')])],
+    ),
+  )
+
+  it('reads the next page as the same statement carrying on', () => {
+    expect(parsed.lines.map((line) => line.details)).toEqual(['First', 'Second', 'Third', 'Fourth'])
+    expect(parsed.warnings).toEqual([])
   })
 })
 

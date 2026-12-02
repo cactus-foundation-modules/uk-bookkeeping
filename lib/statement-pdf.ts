@@ -203,6 +203,8 @@ function readCells(row: PdfTextRow, columns: Column[]): Cells {
 type WorkingLine = {
   y: number
   page: number
+  /** Which statement in the file the line came from: 0 for the first, counting up. */
+  statement: number
   date: string
   cells: Cells
   detailParts: { page: number; y: number; text: string }[]
@@ -288,6 +290,40 @@ function checkAgainstBalances(lines: WorkingLine[]): {
       `The running balance on the statement only agrees with ${best} of ${checks} lines we read. Check the amounts against the PDF before bringing them in, and if they are wrong, import a CSV from your bank instead.`,
     ],
   }
+}
+
+/**
+ * The statements in the file that belong to some other account.
+ *
+ * Some banks put more than one statement in one PDF: Monzo follows the business
+ * account's with one for each pot, under its own title and its own header, and
+ * others do the same with a linked savings account. Read as one table, the pot's
+ * deposit lands in the books twice - once as the transfer out of this account,
+ * which is right, and again as money arriving from nowhere, which is not.
+ *
+ * A title and a header alone do not settle it, because plenty of banks reprint
+ * both at the top of every page. The running balance does. A table that carries
+ * on picks up from the balance the last one finished on, in whichever order the
+ * statement prints; a different account starts from a balance of its own. Where
+ * either side has no balance to compare, the statement stays in, and the balance
+ * check after this one says what it can.
+ */
+function fromOtherAccounts(lines: WorkingLine[]): Set<number> {
+  const other = new Set<number>()
+  let last: WorkingLine | null = null
+  for (const line of lines) {
+    if (last && line.statement !== last.statement) {
+      const carriesOn =
+        !last.balance ||
+        !line.balance ||
+        last.balance.plus(line.amount).equals(line.balance) ||
+        line.balance.plus(last.amount).equals(last.balance)
+      if (!carriesOn) other.add(line.statement)
+    }
+    if (other.has(line.statement)) continue
+    last = line
+  }
+  return other
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +573,7 @@ export function parseStatementPdf(bytes: Buffer): ParsedStatement {
 
   const lines: WorkingLine[] = []
   const unattached: Orphan[] = []
+  const notes: string[] = []
   let usedColumns: Column[] = []
   let headerCount = 0
 
@@ -556,6 +593,10 @@ export function parseStatementPdf(bytes: Buffer): ParsedStatement {
   // and the terms and conditions after it are not to be read as payments.
   let carried: Column[] | null = null
 
+  // Which statement in the file a page belongs to. See `fromOtherAccounts`.
+  let statement = 0
+  const statementOfPage = new Map<number, number>()
+
   for (const [page, rows] of [...byPage.entries()].sort((a, b) => a[0] - b[0])) {
     let columns: Column[] | null = null
     let start = rows.length
@@ -566,9 +607,16 @@ export function parseStatementPdf(bytes: Buffer): ParsedStatement {
         usedColumns = header.columns
         columns = header.columns
         start = index + 1
+        // A header under a title of its own, once a table has already been read,
+        // may be the start of a second statement rather than this one carrying on.
+        const titled = rows
+          .slice(0, index)
+          .some((above) => /\bstatement\b/i.test(above.cells.map((cell) => cell.text).join(' ')))
+        if (titled && lines.length > 0) statement += 1
         break
       }
     }
+    statementOfPage.set(page, statement)
     if (!columns && carried) {
       columns = carried
       start = 0
@@ -590,6 +638,7 @@ export function parseStatementPdf(bytes: Buffer): ParsedStatement {
         lines.push({
           y: row.y,
           page,
+          statement,
           date,
           cells,
           detailParts: cells.details ? [{ page, y: row.y, text: cells.details }] : [],
@@ -618,9 +667,23 @@ export function parseStatementPdf(bytes: Buffer): ParsedStatement {
     }
   }
 
+  const otherAccounts = fromOtherAccounts(lines)
+  if (otherAccounts.size > 0) {
+    const left = lines.filter((line) => otherAccounts.has(line.statement))
+    lines.splice(0, lines.length, ...lines.filter((line) => !otherAccounts.has(line.statement)))
+    const kept = unattached.filter((orphan) => !otherAccounts.has(statementOfPage.get(orphan.page) ?? 0))
+    unattached.splice(0, unattached.length, ...kept)
+    notes.push(
+      left.length === 1
+        ? 'The PDF carries a second statement after this one - a pot or a linked savings account, by the look of it - so we left its one line out. The money going into it already shows here as a transfer.'
+        : `The PDF carries a second statement after this one - a pot or a linked savings account, by the look of it - so we left its ${left.length} lines out. The money going into it already shows here as transfers.`,
+    )
+  }
+
   attachWrappedLines(lines, unattached)
 
-  const { warnings, printedNewestFirst } = checkAgainstBalances(lines)
+  const { warnings: balanceWarnings, printedNewestFirst } = checkAgainstBalances(lines)
+  const warnings = [...balanceWarnings, ...notes]
 
   // Put the lines in the order they happened.
   //
