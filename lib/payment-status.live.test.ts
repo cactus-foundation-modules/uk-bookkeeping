@@ -159,6 +159,132 @@ suite('the payment-status table, against a real database', () => {
     const sql = readFileSync(join(__dirname, '..', 'migrations', '024_vat_payment_status.sql'), 'utf8')
     await client.query(sql)
   })
+  // ---- Marked paid by the owner: mirrors lib/vat-payment.ts ----------------
+
+  /** Posts the entry recordVatPayment posts: one outside-scope line on the VAT payment category. */
+  async function paymentEntry(periodId: string, amount: string): Promise<string> {
+    await client.query('BEGIN')
+    try {
+      const header = await client.query<{ id: string }>(
+        `INSERT INTO "bk_transactions"
+           ("direction", "tax_point_date", "settled_date", "counterparty", "description",
+            "evidence_not_required", "source", "source_ref")
+         VALUES ('expense', '2027-01-20', '2027-01-20', 'HMRC', 'VAT return', TRUE, 'vat-return', $1)
+         RETURNING "id"`,
+        [periodId],
+      )
+      const id = header.rows[0]!.id
+      await client.query(
+        `INSERT INTO "bk_transaction_lines"
+           ("transaction_id", "position", "category_id", "description", "vat_treatment",
+            "vat_rate_code", "vat_rate_percent", "net_amount", "vat_amount", "gross_amount", "is_capital")
+         SELECT $1, 0, c."id", 'VAT return', 'outside_scope', 'outside_scope', 0, $2::numeric, 0, $2::numeric, FALSE
+         FROM "bk_categories" c WHERE c."code" = 'vat-payment'`,
+        [id, amount],
+      )
+      await client.query('COMMIT')
+      return id
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    }
+  }
+
+  const CLAIM = `
+    INSERT INTO "bk_vat_payment_status"
+      ("period_id", "status", "original_amount", "outstanding_amount", "paid_seen_at",
+       "payment_transaction_id", "paid_marked_by_user_id")
+    VALUES ($1, 'paid', $2::numeric, 0, NOW(), $3, $4)
+    ON CONFLICT ("period_id") DO UPDATE SET
+      "status" = 'paid',
+      "original_amount" = COALESCE("bk_vat_payment_status"."original_amount", EXCLUDED."original_amount"),
+      "outstanding_amount" = 0,
+      "paid_seen_at" = COALESCE("bk_vat_payment_status"."paid_seen_at", NOW()),
+      "payment_transaction_id" = EXCLUDED."payment_transaction_id",
+      "paid_marked_by_user_id" = COALESCE("bk_vat_payment_status"."paid_marked_by_user_id", EXCLUDED."paid_marked_by_user_id"),
+      "checked_at" = NOW()
+    WHERE "bk_vat_payment_status"."payment_transaction_id" IS NULL
+       OR NOT EXISTS (
+         SELECT 1 FROM "bk_transactions" t
+         WHERE t."id" = "bk_vat_payment_status"."payment_transaction_id"
+       )`
+
+  const DETAIL = `
+    SELECT s."status", s."paid_marked_by_user_id",
+           t."id" AS "entry_id", t."settled_date" AS "entry_date", t."direction" AS "entry_direction",
+           (SELECT SUM(l."gross_amount") FROM "bk_transaction_lines" l WHERE l."transaction_id" = t."id")::text AS "entry_amount",
+           t."bank_account_id", b."name" AS "bank_account_name"
+    FROM "bk_vat_payment_status" s
+    LEFT JOIN "bk_transactions" t ON t."id" = s."payment_transaction_id"
+    LEFT JOIN "bk_bank_accounts" b ON b."id" = t."bank_account_id"
+    WHERE s."period_id" = $1
+    LIMIT 1`
+
+  it('lets the owner mark a return paid once, with the entry behind it', async () => {
+    const id = await submittedPeriod('2025-04-01', '2025-06-30')
+    const first = await paymentEntry(id, '812.40')
+    expect((await client.query(CLAIM, [id, '812.40', first, 'user-1'])).rowCount).toBe(1)
+
+    // A second click, with its own entry, is refused - the service rolls that entry back.
+    const second = await paymentEntry(id, '812.40')
+    expect((await client.query(CLAIM, [id, '812.40', second, 'user-1'])).rowCount).toBe(0)
+
+    const detail = await client.query(DETAIL, [id])
+    expect(detail.rows[0]).toMatchObject({
+      status: 'paid',
+      paid_marked_by_user_id: 'user-1',
+      entry_id: first,
+      entry_direction: 'expense',
+      entry_amount: '812.40',
+    })
+
+    // HMRC's own answers never touch it once it is paid.
+    await client.query(UPSERT, [id, 'unpaid', '812.40', '812.40', null])
+    expect((await client.query(DETAIL, [id])).rows[0].status).toBe('paid')
+    expect((await client.query(PENDING, ['123456789', true])).rows.map((r) => r.id)).not.toContain(id)
+  })
+
+  it('lets the payment be recorded again once its entry has been deleted', async () => {
+    const id = await submittedPeriod('2025-07-01', '2025-09-30')
+    const first = await paymentEntry(id, '100.00')
+    await client.query(CLAIM, [id, '100.00', first, 'user-1'])
+    await client.query('DELETE FROM "bk_transaction_lines" WHERE "transaction_id" = $1', [first])
+    await client.query('DELETE FROM "bk_transactions" WHERE "id" = $1', [first])
+
+    const detail = await client.query(DETAIL, [id])
+    expect(detail.rows[0]).toMatchObject({ status: 'paid', entry_id: null })
+
+    const again = await paymentEntry(id, '100.00')
+    expect((await client.query(CLAIM, [id, '100.00', again, 'user-1'])).rowCount).toBe(1)
+    expect((await client.query(DETAIL, [id])).rows[0].entry_id).toBe(again)
+  })
+
+  it('records the entry for a return HMRC already said was paid, keeping what HMRC said', async () => {
+    const id = await submittedPeriod('2025-10-01', '2025-12-31')
+    await client.query(UPSERT, [id, 'paid', '640.00', '0.00', '2026-02-07'])
+    const entry = await paymentEntry(id, '640.00')
+    expect((await client.query(CLAIM, [id, '999.99', entry, 'user-2'])).rowCount).toBe(1)
+    const row = await client.query(
+      `SELECT "original_amount"::text AS original, "hmrc_due_date"::text AS due, "paid_seen_at",
+              "payment_transaction_id", "paid_marked_by_user_id"
+       FROM "bk_vat_payment_status" WHERE "period_id" = $1`,
+      [id],
+    )
+    expect(row.rows[0]).toMatchObject({
+      original: '640.00',
+      due: '2026-02-07',
+      payment_transaction_id: entry,
+      paid_marked_by_user_id: 'user-2',
+    })
+    expect(row.rows[0].paid_seen_at).not.toBeNull()
+  })
+
+  it('adds the owner columns with a migration that can be run twice', async () => {
+    const sql = readFileSync(join(__dirname, '..', 'migrations', '027_vat_paid_by_owner.sql'), 'utf8')
+    await client.query(sql)
+    await client.query(sql)
+  })
+
   it('lays out a sandbox test period only when nothing open is left', async () => {
     // Mirrors ensureSandboxTestPeriod in lib/hmrc/service.ts.
     const COUNT = `SELECT COUNT(*)::int AS n FROM "bk_vat_periods"

@@ -6,6 +6,7 @@ import { useAdminConfirm } from '@/components/admin/useAdminConfirm'
 import { hmrcFetch } from '@/modules/uk-bookkeeping/lib/hmrc/fraud-client'
 import { BookkeepingNav, ErrorNotice, PeriodStatusBadge, SandboxBanner } from './Notices'
 import { formatDate, poundsFromString } from './format'
+import VatPaymentPanel, { type VatPayment } from './VatPaymentPanel'
 
 // One VAT return.
 //
@@ -52,6 +53,7 @@ type Detail = {
   netErrors: { net: string; threshold: string; overThreshold: boolean; boxSixTurnover: string }
   comparison: { matches: boolean; differences: { box: string; frozen: string; current: string }[] } | null
   snapshots: { id: string; kind: string; createdAt: string; rowHash: string }[]
+  payment: VatPayment | null
 }
 
 /** What HMRC hold for a filed period, beside what was filed from here. */
@@ -77,10 +79,12 @@ export default function VatReturnScreen({
   id,
   environment,
   canSubmit,
+  canRecord,
 }: {
   id: string
   environment: string
   canSubmit: boolean
+  canRecord: boolean
 }) {
   const adminPath = useAdminPath()
   const [askConfirm, confirmNode] = useAdminConfirm()
@@ -401,6 +405,14 @@ export default function VatReturnScreen({
               </>
             )}
           </dl>
+          <VatPaymentPanel
+            periodId={period.id}
+            direction={detail.direction}
+            amount={boxes.netVatDue ?? '0'}
+            payment={detail.payment}
+            canRecord={canRecord}
+            onRecorded={load}
+          />
           {canSubmit && period.period_key && (
             <div style={{ marginTop: '0.75rem' }}>
               <button

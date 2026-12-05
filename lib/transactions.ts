@@ -598,7 +598,7 @@ export async function getTransaction(id: string): Promise<TransactionWithLines |
  * business fails either way - but it fails as a constraint violation and a 500,
  * and every other refusal in this module is a sentence somebody can act on.
  */
-async function assertBankAccountUsable(id: string | null | undefined): Promise<void> {
+export async function assertBankAccountUsable(id: string | null | undefined): Promise<void> {
   if (!id) return
   const [row] = await prisma.$queryRaw<{ name: string; archived: boolean }[]>`
     SELECT "name", "archived" FROM "bk_bank_accounts" WHERE "id" = ${id} LIMIT 1

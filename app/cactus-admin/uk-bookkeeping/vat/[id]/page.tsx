@@ -22,7 +22,7 @@ export default async function VatReturnPage({ params }: { params: Promise<{ id: 
   return (
     <>
       {leave && <LeaveSubmissionHost mainOrigin={leave.mainOrigin} stayPrefix={leave.stayPrefix} />}
-      <VatReturnScreen id={id} environment={settings.hmrc_environment} canSubmit={access.canSubmit} />
+      <VatReturnScreen id={id} environment={settings.hmrc_environment} canSubmit={access.canSubmit} canRecord={access.canRecord} />
     </>
   )
 }

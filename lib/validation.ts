@@ -98,3 +98,9 @@ export const FraudBagBody = z.object({
 })
 
 export const HmrcCallBody = z.object({ fraudBag: FraudBagBody.optional() })
+
+/** "This return has been paid": which account, and when. The amount is never sent - it is box 5 of what was filed. */
+export const VatPaymentBody = z.object({
+  bankAccountId: z.string().min(1, 'Choose the account it was paid from.'),
+  paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'The date it was paid is not a date we can read.'),
+})

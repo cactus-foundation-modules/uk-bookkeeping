@@ -10,6 +10,7 @@ import {
   listSnapshots,
 } from '@/modules/uk-bookkeeping/lib/periods'
 import { netVatDirection } from '@/modules/uk-bookkeeping/lib/vat-boxes'
+import { getVatPayment } from '@/modules/uk-bookkeeping/lib/vat-payment'
 
 // One period, with its nine boxes worked out from the records as they stand.
 // Recomputed on every read, never served from a stored total: a stored total is
@@ -24,10 +25,11 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
 
   try {
     const computed = await computePeriod(period)
-    const [snapshots, netErrors, comparison] = await Promise.all([
+    const [snapshots, netErrors, comparison, payment] = await Promise.all([
       listSnapshots(id),
       computeNetErrors(period),
       period.status === 'finalised' ? compareWithFinalisedSnapshot(period) : Promise.resolve(null),
+      period.status === 'submitted' ? getVatPayment(id) : Promise.resolve(null),
     ])
 
     return NextResponse.json({
@@ -39,6 +41,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
       snapshots,
       netErrors,
       comparison,
+      payment,
     })
   } catch (error) {
     return toErrorResponse(error)

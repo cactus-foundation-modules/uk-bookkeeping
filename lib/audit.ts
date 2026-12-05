@@ -43,6 +43,7 @@ export type AuditAction =
   | 'period.unfinalised'
   | 'period.submitted'
   | 'period.marked-submitted-elsewhere'
+  | 'period.marked-paid'
   | 'hmrc.connected'
   | 'hmrc.disconnected'
   | 'hmrc.refresh-failed'

@@ -1,6 +1,6 @@
 {
   "name": "uk-bookkeeping",
-  "version": "0.2.65",
+  "version": "0.2.66",
   "tablePrefix": "bk_",
   "description": "UK bookkeeping with double-entry accounts, Making Tax Digital VAT returns and corporation tax. Records income and expenses with evidence, keeps one set of books behind them, and produces profit and loss accounts, balance sheets, VAT returns and a company tax computation from those records.",
   "permissions": [
@@ -30,6 +30,8 @@
   ],
   "cookieCategories": [],
   "teardown": [
+    "bk_balance_check_entries",
+    "bk_balance_checks",
     "bk_ct_adjustments",
     "bk_ct_computations",
     "bk_ct_rates",
@@ -53,6 +55,7 @@
     "bk_bank_statements",
     "bk_accounts",
     "bk_bank_accounts",
+    "bk_vat_payment_status",
     "bk_vat_periods",
     "bk_categories",
     "bk_import_batches",
